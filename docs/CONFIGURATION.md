@@ -116,6 +116,7 @@ S3 bucket is always created with:
 - Server-side encryption (AES-256)
 - Public access blocked
 - HTTPS only: a bucket policy denies any request made over plain HTTP
+- CORS allowing `GET`/`PUT`/`POST` from the frontend origin (`whispa:frontendUrl`)
 - Lifecycle rules: move to IA after 30 days, Glacier after 90 days, delete noncurrent versions after 30 days
 
 These settings are not currently configurable via Pulumi config.
@@ -123,6 +124,32 @@ These settings are not currently configurable via Pulumi config.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `whispa:audioReplicaRegion` | (none) | Replicate the audio bucket to a bucket in this region (e.g. `ap-southeast-4`). Must differ from `aws:region`. The replica gets the same settings as above, and objects land in Infrequent Access. Deletes replicate too, so the replica keeps recordings no longer than the source does. Only objects written after you turn this on are copied |
+
+### Bring-your-own bucket
+
+Deployments that don't use the Pulumi stack (e.g. a Coolify/EC2 install with a
+hand-created bucket in `S3_AUDIO_BUCKET`) must configure the bucket's CORS
+themselves. **In-app audio playback hard-requires it**: the player's `<audio>`
+element uses `crossorigin="anonymous"`, so without a CORS rule the browser
+rejects the presigned-URL response ("The element has no supported sources")
+even though the file itself is fine. Allow at least `GET` from the app origin:
+
+```bash
+aws s3api put-bucket-cors --bucket <your-audio-bucket> --cors-configuration '{
+  "CORSRules": [
+    {
+      "AllowedOrigins": ["https://your-whispa-domain.example.com"],
+      "AllowedMethods": ["GET", "HEAD"],
+      "AllowedHeaders": ["*"],
+      "ExposeHeaders": ["Content-Range", "Accept-Ranges", "Content-Length"],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}'
+```
+
+Local MinIO (the whispa repo's docker-compose) is not affected — it allows all
+origins by default.
 
 ## Speech-to-Text Configuration
 
