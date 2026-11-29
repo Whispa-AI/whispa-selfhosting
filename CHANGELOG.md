@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.0.217] - 2026-11-29
+
 ### Changed
 - The example deploy workflow moved from a commented-out
   `.github/workflows/deploy.yml` to `examples/github-actions/deploy.yml`, so it
