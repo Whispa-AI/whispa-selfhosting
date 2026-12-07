@@ -28,17 +28,12 @@ public class CertificateStack : ComponentResource
             throw new InvalidOperationException("hostedZoneId is required to auto-manage certificates.");
         }
 
-        var altNames = new List<string>();
-        if (!string.IsNullOrWhiteSpace(config.ApiDomainName) &&
-            !string.Equals(config.ApiDomainName, config.DomainName, StringComparison.OrdinalIgnoreCase))
-        {
-            altNames.Add(config.ApiDomainName);
-        }
+        var altNames = BuildSubjectAlternativeNames(config.DomainName, config.ApiDomainName);
 
         var cert = new Certificate($"{name}-cert", new CertificateArgs
         {
             DomainName = config.DomainName,
-            SubjectAlternativeNames = altNames.Count > 0 ? altNames : null,
+            SubjectAlternativeNames = altNames.Count > 0 ? altNames.ToList() : null,
             ValidationMethod = "DNS",
             Tags = new InputMap<string>
             {
@@ -61,6 +56,9 @@ public class CertificateStack : ComponentResource
                     Type = option.ResourceRecordType,
                     Records = new[] { option.ResourceRecordValue },
                     Ttl = 300,
+                    // Safe during create-before-replace certificate rotations when
+                    // an existing validation CNAME already exists for the domain.
+                    AllowOverwrite = true,
                 }, new CustomResourceOptions { Parent = this });
 
                 fqdns.Add(option.ResourceRecordName);
@@ -78,5 +76,31 @@ public class CertificateStack : ComponentResource
         CertificateArn = validation.CertificateArn;
 
         RegisterOutputs();
+    }
+
+    /// <summary>
+    /// Computes the ACM certificate Subject Alternative Names for a deployment:
+    /// the API subdomain (when distinct) plus <c>www.&lt;domainName&gt;</c>
+    /// (matching DnsStack's www CNAME and ComputeStack's redirect rule).
+    /// </summary>
+    public static IReadOnlyList<string> BuildSubjectAlternativeNames(string domainName, string? apiDomainName)
+    {
+        var altNames = new List<string>();
+        if (!string.IsNullOrWhiteSpace(apiDomainName) &&
+            !string.Equals(apiDomainName, domainName, StringComparison.OrdinalIgnoreCase))
+        {
+            altNames.Add(apiDomainName);
+        }
+
+        if (!domainName.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+        {
+            var wwwDomain = $"www.{domainName}";
+            if (!altNames.Contains(wwwDomain, StringComparer.OrdinalIgnoreCase))
+            {
+                altNames.Add(wwwDomain);
+            }
+        }
+
+        return altNames;
     }
 }
