@@ -224,6 +224,43 @@ public class ComputeStack : ComponentResource
             },
         }, new CustomResourceOptions { Parent = this });
 
+        // Redirect www.<domain> to the canonical apex/subdomain so cookies and CORS
+        // always stay on FrontendUrl (matches DnsStack's www CNAME and CertificateStack's www SAN).
+        if (!config.DomainName.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+        {
+            new ListenerRule($"{name}-www-redirect-rule", new ListenerRuleArgs
+            {
+                ListenerArn = httpsListener.Arn,
+                Priority = 4,
+                Conditions = new[]
+                {
+                    new ListenerRuleConditionArgs
+                    {
+                        HostHeader = new ListenerRuleConditionHostHeaderArgs
+                        {
+                            Values = new[] { $"www.{config.DomainName}" },
+                        },
+                    },
+                },
+                Actions = new[]
+                {
+                    new ListenerRuleActionArgs
+                    {
+                        Type = "redirect",
+                        Redirect = new ListenerRuleActionRedirectArgs
+                        {
+                            Protocol = "HTTPS",
+                            Port = "443",
+                            Host = config.DomainName,
+                            Path = "/#{path}",
+                            Query = "#{query}",
+                            StatusCode = "HTTP_301",
+                        },
+                    },
+                },
+            }, new CustomResourceOptions { Parent = this });
+        }
+
         // Route all requests for the API domain to backend
         if (!string.IsNullOrWhiteSpace(config.ApiDomainName) &&
             !string.Equals(config.ApiDomainName, config.DomainName, StringComparison.OrdinalIgnoreCase))
