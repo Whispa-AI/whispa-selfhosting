@@ -359,7 +359,7 @@ public class ComputeStack : ComponentResource
                         new { name = "DB_USER", value = config.DbUsername },
 
                         // Email
-                        new { name = "AWS_SES_REGION", value = region },
+                        new { name = "AWS_SES_REGION", value = config.SesRegion },
                         new { name = "MAIL_FROM", value = config.MailFrom },
                         new { name = "MAIL_FROM_NAME", value = config.MailFromName },
                         new { name = "FEEDBACK_EMAIL", value = config.FeedbackEmail },

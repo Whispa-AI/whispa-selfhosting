@@ -234,6 +234,7 @@ role automatically — no API key needed.
 | `whispa:mailFrom` | (required) | Verified SES sender email address |
 | `whispa:mailFromName` | `Whispa` | Sender display name |
 | `whispa:feedbackEmail` | Same as `mailFrom` | Feedback/support email address |
+| `whispa:sesRegion` | deploy region (`aws:region`) | Region for SES sends. SES identities and sandbox status are per region; override only to send through a region where `mailFrom` is already verified and in production. |
 
 ## Application URLs
 
@@ -442,7 +443,7 @@ These environment variables are automatically set from Pulumi configuration in t
 | `ELEVENLABS_API_KEY` | Secrets Manager | ElevenLabs API key (if configured) |
 | `S3_AUDIO_BUCKET` | S3 bucket name | Audio file storage bucket |
 | `S3_AUDIO_REGION` | `aws:region` | S3 bucket region |
-| `AWS_SES_REGION` | `aws:region` | SES email region |
+| `AWS_SES_REGION` | `whispa:sesRegion` | SES email region |
 | `MAIL_FROM` | `whispa:mailFrom` | Sender email address |
 | `MAIL_FROM_NAME` | `whispa:mailFromName` | Sender display name |
 | `FEEDBACK_EMAIL` | `whispa:feedbackEmail` | Feedback email address |

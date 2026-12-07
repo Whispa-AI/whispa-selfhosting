@@ -148,6 +148,13 @@ public class WhispaConfig
     /// <summary>Feedback/support email address</summary>
     public string FeedbackEmail => _config.Get("feedbackEmail") ?? MailFrom;
 
+    /// <summary>
+    /// AWS region for SES sends (defaults to the deployment region). SES identities and
+    /// sandbox status are per region, so a stack can send through a region where
+    /// <c>mailFrom</c> is already verified and out of the sandbox.
+    /// </summary>
+    public string SesRegion => _config.Get("sesRegion") ?? AwsRegion;
+
     /// <summary>Client/deployment name stamped into feedback email subjects (default: Whispa)</summary>
     public string ClientName => _config.Get("clientName") ?? "Whispa";
 
