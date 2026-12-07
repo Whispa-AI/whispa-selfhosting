@@ -33,12 +33,14 @@ public class DnsStack : ComponentResource
             return;
         }
 
-        // Create A record alias to ALB
+        // Create A record alias to ALB (AllowOverwrite lets migrations adopt
+        // pre-existing cutover records in Route53 without downtime).
         var aRecord = new Record($"{name}-a-record", new RecordArgs
         {
             ZoneId = config.HostedZoneId,
             Name = config.DomainName,
             Type = "A",
+            AllowOverwrite = true,
             Aliases = new[]
             {
                 new RecordAliasArgs
@@ -59,6 +61,7 @@ public class DnsStack : ComponentResource
                 ZoneId = config.HostedZoneId,
                 Name = config.ApiDomainName,
                 Type = "A",
+                AllowOverwrite = true,
                 Aliases = new[]
                 {
                     new RecordAliasArgs
@@ -80,6 +83,7 @@ public class DnsStack : ComponentResource
                 Name = $"www.{config.DomainName}",
                 Type = "CNAME",
                 Ttl = 300,
+                AllowOverwrite = true,
                 Records = new[] { config.DomainName },
             }, new CustomResourceOptions { Parent = this });
         }
