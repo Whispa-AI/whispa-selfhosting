@@ -161,14 +161,14 @@ return await Deployment.RunAsync(() =>
         {
             connectLambda = new LambdaStack("connect-lambda", config,
                 backendUrl: backendUrl,
-                connectApiKey: secrets.ConnectApiKey);
+                connectApiKeySecretArn: secrets.ConnectApiKeySecretArn);
         }
 
         if (config.DeployEventBridgeConsumer)
         {
             eventBridge = new EventBridgeStack("eventbridge", config,
                 backendUrl: backendUrl,
-                connectApiKey: secrets.ConnectApiKey);
+                connectApiKeySecretArn: secrets.ConnectApiKeySecretArn);
         }
     }
 

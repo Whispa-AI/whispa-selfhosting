@@ -28,8 +28,11 @@ public class SecretsStack : ComponentResource
     /// <summary>API keys secret ARN (LLM, Deepgram, ElevenLabs)</summary>
     public Output<string> ApiKeysSecretArn { get; }
 
-    /// <summary>Connect API key value (for Lambda env var)</summary>
+    /// <summary>Connect API key value (kept for compatibility; Lambdas read ConnectApiKeySecretArn)</summary>
     public Output<string> ConnectApiKey { get; }
+
+    /// <summary>Dedicated Secrets Manager ARN holding ONLY the Connect API key for Lambdas</summary>
+    public Output<string> ConnectApiKeySecretArn { get; }
 
     /// <summary>Bootstrap superuser password secret ARN (optional)</summary>
     public Output<string> SuperuserPasswordSecretArn { get; }
@@ -145,6 +148,27 @@ public class SecretsStack : ComponentResource
         }, new CustomResourceOptions { Parent = this });
 
         AppSecretsArn = appSecrets.Arn;
+
+        // Dedicated secret for Connect / EventBridge Lambdas so they never need
+        // read access to app-secrets (which also holds JWT signing keys).
+        var connectApiKeySecret = new Secret($"{name}-connect-api-key", new SecretArgs
+        {
+            Name = $"{config.ProjectName}/{config.Environment}/connect-api-key",
+            Description = "AWS Connect Lambda-to-backend API key",
+            Tags = new InputMap<string>
+            {
+                ["Project"] = config.ProjectName,
+                ["Environment"] = config.Environment,
+            },
+        }, new CustomResourceOptions { Parent = this });
+
+        new SecretVersion($"{name}-connect-api-key-version", new SecretVersionArgs
+        {
+            SecretId = connectApiKeySecret.Id,
+            SecretString = connectApiKey.Result,
+        }, new CustomResourceOptions { Parent = this });
+
+        ConnectApiKeySecretArn = connectApiKeySecret.Arn;
 
         // ===================
         // API Keys Secret (from user config)
