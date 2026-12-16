@@ -29,8 +29,8 @@ Internet → ALB (public) → ECS Tasks (private) → RDS (private)
 
 **In Transit**:
 - All external traffic uses TLS 1.2+ (TLS 1.2 limited to AEAD cipher suites, with hybrid post-quantum key exchange for clients that support it)
-- ALB terminates SSL with ACM certificates
-- Internal traffic uses HTTPS between services
+- ALB terminates TLS with ACM certificates; ALB-to-ECS traffic stays inside private VPC subnets over security-group-restricted HTTP
+- Database connections between ECS and RDS enforce SSL/TLS (`rds.force_ssl`)
 
 **At Rest**:
 - RDS encryption enabled by default

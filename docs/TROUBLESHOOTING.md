@@ -373,18 +373,17 @@ aws ecs execute-command \
 
 If you can't resolve an issue:
 
-1. **Collect diagnostic information**:
-   ```bash
-   # Get Pulumi state
-   pulumi stack export > state.json
+> **Security & Privacy Warning:** Never attach raw `pulumi stack export` output or unredacted application logs to a public GitHub issue. Pulumi state and service logs may contain sensitive configuration, ARNs, hostnames, or customer/call data. Always strip secrets, account IDs, and PII before sharing diagnostics, or send redacted diagnostics privately to support.
 
-   # Get recent logs
+1. **Collect diagnostic information** (for private support review — redact before sharing):
+   ```bash
+   # Get recent logs (review and redact any sensitive entries before sharing)
    aws logs tail /ecs/whispa-prod-backend --since 1h > backend-logs.txt
 
    # Get service status
    aws ecs describe-services --cluster whispa-prod --services whispa-prod-backend > service-status.json
    ```
 
-2. **Open an issue**: [GitHub Issues](https://github.com/Whispa-AI/whispa-selfhosting/issues)
+2. **Open an issue** (without secrets or customer data): [GitHub Issues](https://github.com/Whispa-AI/whispa-selfhosting/issues)
 
 3. **Contact support**: support@whispa.ai
