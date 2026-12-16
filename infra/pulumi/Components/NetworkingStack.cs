@@ -41,8 +41,11 @@ public class NetworkingStack : ComponentResource
     /// <summary>Security group for ALB</summary>
     public Output<string> AlbSecurityGroupId { get; }
 
-    /// <summary>Security group for ECS tasks</summary>
+    /// <summary>Security group for backend ECS tasks (permitted to reach RDS)</summary>
     public Output<string> EcsSecurityGroupId { get; }
+
+    /// <summary>Security group for frontend ECS tasks (ALB TCP/3000 only; no RDS or UDP media access)</summary>
+    public Output<string> FrontendEcsSecurityGroupId { get; }
 
     /// <summary>Security group for RDS</summary>
     public Output<string> RdsSecurityGroupId { get; }
@@ -353,7 +356,7 @@ public class NetworkingStack : ComponentResource
             MediaLoadBalancerSecurityGroupId = mediaLbSg.Id;
         }
 
-        // ECS Security Group - allows traffic from ALB
+        // Backend ECS Security Group - allows API traffic from ALB (and optional UDP media)
         var ecsIngress = new List<SecurityGroupIngressArgs>
         {
             new()
@@ -363,14 +366,6 @@ public class NetworkingStack : ComponentResource
                 ToPort = 8000,
                 SecurityGroups = new[] { albSg.Id },
                 Description = "Backend from ALB",
-            },
-            new()
-            {
-                Protocol = "tcp",
-                FromPort = 3000,
-                ToPort = 3000,
-                SecurityGroups = new[] { albSg.Id },
-                Description = "Frontend from ALB",
             },
         };
 
@@ -435,7 +430,42 @@ public class NetworkingStack : ComponentResource
 
         EcsSecurityGroupId = ecsSg.Id;
 
-        // RDS Security Group - allows traffic from ECS tasks only
+        // Frontend ECS Security Group - isolated from RDS and UDP media ingress
+        var frontendEcsSg = new SecurityGroup($"{name}-frontend-ecs-sg", new SecurityGroupArgs
+        {
+            VpcId = vpc.Id,
+            Description = "Security group for frontend ECS tasks (no RDS access)",
+            Ingress = new[]
+            {
+                new SecurityGroupIngressArgs
+                {
+                    Protocol = "tcp",
+                    FromPort = 3000,
+                    ToPort = 3000,
+                    SecurityGroups = new[] { albSg.Id },
+                    Description = "Frontend from ALB",
+                },
+            },
+            Egress = new[]
+            {
+                new SecurityGroupEgressArgs
+                {
+                    Protocol = "-1",
+                    FromPort = 0,
+                    ToPort = 0,
+                    CidrBlocks = new[] { "0.0.0.0/0" },
+                    Description = "Allow outbound for image pulls and HTTPS API calls",
+                },
+            },
+            Tags = new InputMap<string>
+            {
+                ["Name"] = config.ResourceName("frontend-ecs-sg"),
+            },
+        }, new CustomResourceOptions { Parent = this });
+
+        FrontendEcsSecurityGroupId = frontendEcsSg.Id;
+
+        // RDS Security Group - allows PostgreSQL from backend ECS tasks only; no outbound needed
         var rdsSg = new SecurityGroup($"{name}-rds-sg", new SecurityGroupArgs
         {
             VpcId = vpc.Id,
@@ -448,20 +478,10 @@ public class NetworkingStack : ComponentResource
                     FromPort = 5432,
                     ToPort = 5432,
                     SecurityGroups = new[] { ecsSg.Id },
-                    Description = "PostgreSQL from ECS tasks",
+                    Description = "PostgreSQL from backend ECS tasks",
                 },
             },
-            Egress = new[]
-            {
-                new SecurityGroupEgressArgs
-                {
-                    Protocol = "-1",
-                    FromPort = 0,
-                    ToPort = 0,
-                    CidrBlocks = new[] { "0.0.0.0/0" },
-                    Description = "Allow all outbound",
-                },
-            },
+            Egress = Array.Empty<SecurityGroupEgressArgs>(),
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("rds-sg"),

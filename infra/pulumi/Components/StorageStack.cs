@@ -219,22 +219,13 @@ public class StorageStack : ComponentResource
 
         var replicaVersioning = SecureBucket($"{name}-audio-replica", replicaBucket, replicaOptions);
 
+        var accountId = global::Pulumi.Aws.GetCallerIdentity.Invoke().Apply(id => id.AccountId);
+
         var replicationRole = new Role($"{name}-audio-replication-role", new RoleArgs
         {
             Name = config.ResourceName("audio-replication"),
-            AssumeRolePolicy = JsonSerializer.Serialize(new
-            {
-                Version = "2012-10-17",
-                Statement = new[]
-                {
-                    new
-                    {
-                        Effect = "Allow",
-                        Principal = new { Service = "s3.amazonaws.com" },
-                        Action = "sts:AssumeRole",
-                    },
-                },
-            }),
+            AssumeRolePolicy = Output.Tuple(accountId, sourceBucket.Arn)
+                .Apply(values => ReplicationAssumeRolePolicy(values.Item1, values.Item2)),
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("audio-replication"),
@@ -340,6 +331,36 @@ public class StorageStack : ComponentResource
                     Effect = "Allow",
                     Action = new[] { "s3:ReplicateObject", "s3:ReplicateDelete", "s3:ReplicateTags" },
                     Resource = $"{replicaBucketArn}/*",
+                },
+            },
+        });
+
+    /// <summary>
+    /// Trust policy for the S3 cross-region replication role, scoped to this
+    /// AWS account and source audio bucket to prevent cross-account confused-deputy abuse.
+    /// </summary>
+    public static string ReplicationAssumeRolePolicy(string accountId, string sourceBucketArn) =>
+        JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new[]
+            {
+                new
+                {
+                    Effect = "Allow",
+                    Principal = new { Service = "s3.amazonaws.com" },
+                    Action = "sts:AssumeRole",
+                    Condition = new
+                    {
+                        StringEquals = new Dictionary<string, string>
+                        {
+                            ["aws:SourceAccount"] = accountId,
+                        },
+                        ArnLike = new Dictionary<string, string>
+                        {
+                            ["aws:SourceArn"] = sourceBucketArn,
+                        },
+                    },
                 },
             },
         });

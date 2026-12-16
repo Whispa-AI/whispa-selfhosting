@@ -638,6 +638,13 @@ public class WhispaConfig
     public bool IsProduction => IsProductionEnvironment(Environment);
 
     /// <summary>
+    /// Enable ECS Exec on the backend service for interactive break-glass debugging
+    /// (default: false in production, true in non-production). Frontend tasks never
+    /// enable ECS Exec. When enabled, sessions are audit-logged to CloudWatch Logs.
+    /// </summary>
+    public bool EnableEcsExec => _config.GetBoolean("enableEcsExec") ?? !IsProduction;
+
+    /// <summary>
     /// An environment is production when its name ends in "prod": "prod" itself
     /// and prefixed names like "acme-prod". The single definition every
     /// production-only setting uses; an equality check against "prod" misses
