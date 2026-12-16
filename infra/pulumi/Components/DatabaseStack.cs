@@ -28,6 +28,27 @@ public class DatabaseStack : ComponentResource
     /// <summary>Full database connection string for asyncpg</summary>
     public Output<string> DatabaseUrl { get; }
 
+    /// <summary>RDS log streams exported to CloudWatch Logs (captures pgaudit output).</summary>
+    public static readonly string[] CloudwatchLogsExports = { "postgresql", "upgrade" };
+
+    /// <summary>
+    /// Required PostgreSQL parameter settings, including TLS enforcement and pgaudit.
+    /// </summary>
+    public static (string Name, string Value, string? ApplyMethod)[] RequiredPostgresParameters() =>
+    [
+        // Enforce SSL/TLS on every client connection to RDS
+        ("rds.force_ssl", "1", "pending-reboot"),
+        // Log slow queries (for debugging)
+        ("log_min_duration_statement", "1000", null),
+        // Connection pooling friendly settings
+        ("idle_in_transaction_session_timeout", "60000", null),
+        // Audit logging: pgaudit records schema and role/permission changes in the
+        // PostgreSQL log. Loading the library is static, so it takes effect after the
+        // next reboot of the instance.
+        ("shared_preload_libraries", "pg_stat_statements,pgaudit", "pending-reboot"),
+        ("pgaudit.log", "ddl,role", null),
+    ];
+
     public DatabaseStack(
         string name,
         WhispaConfig config,
@@ -53,35 +74,21 @@ public class DatabaseStack : ComponentResource
         {
             Family = "postgres17",
             Description = "Parameter group for Whispa PostgreSQL",
-            Parameters = new[]
-            {
-                // Log slow queries (for debugging)
-                new ParameterGroupParameterArgs
+            Parameters = RequiredPostgresParameters()
+                .Select(p =>
                 {
-                    Name = "log_min_duration_statement",
-                    Value = "1000",  // Log queries taking > 1 second
-                },
-                // Connection pooling friendly settings
-                new ParameterGroupParameterArgs
-                {
-                    Name = "idle_in_transaction_session_timeout",
-                    Value = "60000",  // 60 seconds
-                },
-                // Audit logging: pgaudit records schema and role/permission changes in the
-                // PostgreSQL log. Loading the library is static, so it takes effect after the
-                // next reboot of the instance.
-                new ParameterGroupParameterArgs
-                {
-                    Name = "shared_preload_libraries",
-                    Value = "pg_stat_statements,pgaudit",
-                    ApplyMethod = "pending-reboot",
-                },
-                new ParameterGroupParameterArgs
-                {
-                    Name = "pgaudit.log",
-                    Value = "ddl,role",
-                },
-            },
+                    var arg = new ParameterGroupParameterArgs
+                    {
+                        Name = p.Name,
+                        Value = p.Value,
+                    };
+                    if (p.ApplyMethod is not null)
+                    {
+                        arg.ApplyMethod = p.ApplyMethod;
+                    }
+                    return arg;
+                })
+                .ToArray(),
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("db-params"),
@@ -122,8 +129,11 @@ public class DatabaseStack : ComponentResource
             PerformanceInsightsEnabled = true,
             PerformanceInsightsRetentionPeriod = 7,
 
-            // Deletion protection - disable for dev, enable for prod
-            DeletionProtection = config.IsProduction,
+            // Export PostgreSQL and upgrade logs (including pgaudit) to CloudWatch Logs
+            EnabledCloudwatchLogsExports = CloudwatchLogsExports,
+
+            // Deletion protection - defaults to IsProduction, overridable via deletionProtection
+            DeletionProtection = config.DeletionProtection,
 
             // Skip final snapshot for easier cleanup in dev
             // For prod: final snapshot identifier is static to avoid Pulumi drift on each run
