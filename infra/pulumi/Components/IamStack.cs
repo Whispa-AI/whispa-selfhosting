@@ -9,17 +9,104 @@ using Whispa.Aws.Pulumi.Configuration;
 namespace Whispa.Aws.Pulumi.Components;
 
 /// <summary>
-/// Creates IAM roles and policies for ECS tasks:
-/// - Task Execution Role (used by ECS agent to pull images, read secrets)
-/// - Task Role (used by application to access AWS services like S3, SES)
+/// Creates least-privilege IAM roles and policies for ECS tasks:
+/// - Backend Task Execution Role (ECR pulls, CloudWatch logs, Secrets Manager)
+/// - Backend Task Role (S3 audio bucket, SES, optional Bedrock/Connect/KVS/Transcribe)
+/// - Frontend Task Execution Role (ECR pulls, CloudWatch logs — NO Secrets Manager)
+/// - Frontend Task Role (zero application AWS permissions)
 /// </summary>
 public class IamStack : ComponentResource
 {
-    /// <summary>ECS Task Execution Role ARN</summary>
+    /// <summary>Backend ECS Task Execution Role ARN</summary>
     public Output<string> TaskExecutionRoleArn { get; }
 
-    /// <summary>ECS Task Role ARN</summary>
+    /// <summary>Backend ECS Task Role ARN</summary>
     public Output<string> TaskRoleArn { get; }
+
+    /// <summary>Frontend ECS Task Execution Role ARN (no Secrets Manager access)</summary>
+    public Output<string> FrontendTaskExecutionRoleArn { get; }
+
+    /// <summary>Frontend ECS Task Role ARN (no application AWS permissions)</summary>
+    public Output<string> FrontendTaskRoleArn { get; }
+
+    /// <summary>
+    /// ECS tasks trust policy with confused-deputy protection scoped to this AWS account.
+    /// </summary>
+    public static string EcsTasksAssumeRolePolicy(string accountId) =>
+        JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new[]
+            {
+                new
+                {
+                    Effect = "Allow",
+                    Principal = new { Service = "ecs-tasks.amazonaws.com" },
+                    Action = "sts:AssumeRole",
+                    Condition = new
+                    {
+                        StringEquals = new Dictionary<string, string>
+                        {
+                            ["aws:SourceAccount"] = accountId,
+                        },
+                        ArnLike = new Dictionary<string, string>
+                        {
+                            ["aws:SourceArn"] = $"arn:aws:ecs:*:{accountId}:*",
+                        },
+                    },
+                },
+            },
+        });
+
+    /// <summary>
+    /// Scoped ECS task scale-in protection policy pinned to this account, region, and cluster.
+    /// </summary>
+    public static string BuildTaskProtectionPolicy(string region, string accountId, string clusterName) =>
+        JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new[]
+            {
+                new
+                {
+                    Sid = "TaskScaleInProtection",
+                    Effect = "Allow",
+                    Action = new[] { "ecs:UpdateTaskProtection" },
+                    Resource = $"arn:aws:ecs:{region}:{accountId}:task/{clusterName}/*",
+                },
+            },
+        });
+
+    /// <summary>
+    /// Scoped Kinesis Video Streams policy pinned to this account, region, and stream prefix.
+    /// </summary>
+    public static string BuildKvsPolicy(string region, string accountId, string kvsStreamPrefix) =>
+        JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new object[]
+            {
+                new
+                {
+                    Sid = "KinesisVideoListStreams",
+                    Effect = "Allow",
+                    Action = new[] { "kinesisvideo:ListStreams" },
+                    Resource = "*",
+                },
+                new
+                {
+                    Sid = "KinesisVideoAccess",
+                    Effect = "Allow",
+                    Action = new[]
+                    {
+                        "kinesisvideo:GetDataEndpoint",
+                        "kinesisvideo:GetMedia",
+                        "kinesisvideo:DescribeStream",
+                    },
+                    Resource = $"arn:aws:kinesisvideo:{region}:{accountId}:stream/{kvsStreamPrefix}-*",
+                },
+            },
+        });
 
     public IamStack(
         string name,
@@ -34,20 +121,8 @@ public class IamStack : ComponentResource
         ComponentResourceOptions? options = null)
         : base("whispa:iam:IamStack", name, options)
     {
-        // ECS tasks assume role trust policy
-        var ecsTasksAssumeRolePolicy = JsonSerializer.Serialize(new
-        {
-            Version = "2012-10-17",
-            Statement = new[]
-            {
-                new
-                {
-                    Effect = "Allow",
-                    Principal = new { Service = "ecs-tasks.amazonaws.com" },
-                    Action = "sts:AssumeRole",
-                },
-            },
-        });
+        var accountId = Output.Create(GetCallerIdentity.InvokeAsync()).Apply(id => id.AccountId);
+        var ecsTasksAssumeRolePolicy = accountId.Apply(EcsTasksAssumeRolePolicy);
 
         // ===================
         // Task Execution Role
@@ -187,26 +262,25 @@ public class IamStack : ComponentResource
             Policy = s3Policy,
         }, new CustomResourceOptions { Parent = this });
 
-        // CloudWatch logs policy (for application logging)
-        var logsPolicy = Output.All(backendLogGroupArn, frontendLogGroupArn)
-            .Apply(arns => JsonSerializer.Serialize(new
+        // CloudWatch logs policy (scoped to backend log group only)
+        var logsPolicy = backendLogGroupArn.Apply(arn => JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new[]
             {
-                Version = "2012-10-17",
-                Statement = new[]
+                new
                 {
-                    new
+                    Sid = "WriteLogs",
+                    Effect = "Allow",
+                    Action = new[]
                     {
-                        Sid = "WriteLogs",
-                        Effect = "Allow",
-                        Action = new[]
-                        {
-                            "logs:CreateLogStream",
-                            "logs:PutLogEvents",
-                        },
-                        Resource = arns.Select(arn => $"{arn}:*").ToArray(),
+                        "logs:CreateLogStream",
+                        "logs:PutLogEvents",
                     },
+                    Resource = new[] { $"{arn}:*" },
                 },
-            }));
+            },
+        }));
 
         new RolePolicy($"{name}-task-logs", new RolePolicyArgs
         {
@@ -214,54 +288,68 @@ public class IamStack : ComponentResource
             Policy = logsPolicy,
         }, new CustomResourceOptions { Parent = this });
 
-        // ECS Exec policy (SSM messages)
-        var ecsExecPolicy = JsonSerializer.Serialize(new
+        // ECS Exec policy (SSM messages + CloudWatch audit log delivery) — only
+        // attached when ECS Exec is enabled on the backend service.
+        if (config.EnableEcsExec)
         {
-            Version = "2012-10-17",
-            Statement = new[]
-            {
-                new
-                {
-                    Sid = "EcsExec",
-                    Effect = "Allow",
-                    Action = new[]
-                    {
-                        "ssmmessages:CreateControlChannel",
-                        "ssmmessages:CreateDataChannel",
-                        "ssmmessages:OpenControlChannel",
-                        "ssmmessages:OpenDataChannel",
-                        "ssm:UpdateInstanceInformation",
-                    },
-                    Resource = "*",
-                },
-            },
-        });
+            var execAuditLogGroupArn = accountId.Apply(id =>
+                $"arn:aws:logs:{config.AwsRegion}:{id}:log-group:/ecs/{config.ResourceName("exec-audit")}");
 
-        new RolePolicy($"{name}-task-exec", new RolePolicyArgs
-        {
-            Role = taskRole.Name,
-            Policy = ecsExecPolicy,
-        }, new CustomResourceOptions { Parent = this });
+            var ecsExecPolicy = execAuditLogGroupArn.Apply(auditArn => JsonSerializer.Serialize(new
+            {
+                Version = "2012-10-17",
+                Statement = new object[]
+                {
+                    new
+                    {
+                        Sid = "EcsExec",
+                        Effect = "Allow",
+                        Action = new[]
+                        {
+                            "ssmmessages:CreateControlChannel",
+                            "ssmmessages:CreateDataChannel",
+                            "ssmmessages:OpenControlChannel",
+                            "ssmmessages:OpenDataChannel",
+                            "ssm:UpdateInstanceInformation",
+                        },
+                        Resource = "*",
+                    },
+                    new
+                    {
+                        Sid = "EcsExecAuditLogGroups",
+                        Effect = "Allow",
+                        Action = new[] { "logs:DescribeLogGroups" },
+                        Resource = "*",
+                    },
+                    new
+                    {
+                        Sid = "EcsExecAuditLogs",
+                        Effect = "Allow",
+                        Action = new[]
+                        {
+                            "logs:CreateLogStream",
+                            "logs:DescribeLogStreams",
+                            "logs:PutLogEvents",
+                        },
+                        Resource = new[] { auditArn, $"{auditArn}:*" },
+                    },
+                },
+            }));
+
+            new RolePolicy($"{name}-task-exec", new RolePolicyArgs
+            {
+                Role = taskRole.Name,
+                Policy = ecsExecPolicy,
+            }, new CustomResourceOptions { Parent = this });
+        }
 
         // Task scale-in protection: the backend marks itself protected while it
         // holds live voice calls, so a rolling deploy waits for the drain to
         // finish instead of cutting calls off (whispa docs/zero-downtime-deploys.md).
         // The task-local agent endpoint acts as the task itself; this grant is the
-        // only prerequisite. Scoped to this stack's cluster tasks.
-        var taskProtectionPolicy = JsonSerializer.Serialize(new
-        {
-            Version = "2012-10-17",
-            Statement = new[]
-            {
-                new
-                {
-                    Sid = "TaskScaleInProtection",
-                    Effect = "Allow",
-                    Action = new[] { "ecs:UpdateTaskProtection" },
-                    Resource = $"arn:aws:ecs:*:*:task/{config.ResourceName("cluster")}/*",
-                },
-            },
-        });
+        // only prerequisite. Scoped to this stack's region, account, and cluster.
+        var taskProtectionPolicy = accountId.Apply(id =>
+            BuildTaskProtectionPolicy(config.AwsRegion, id, config.ResourceName("cluster")));
 
         new RolePolicy($"{name}-task-protection", new RolePolicyArgs
         {
@@ -274,8 +362,8 @@ public class IamStack : ComponentResource
         // the default provider is Bedrock, so a zero-config deployment gets these grants.
         if (config.UseBedrock)
         {
-            var bedrockPolicy = Output.Create(GetCallerIdentity.InvokeAsync())
-                .Apply(identity => JsonSerializer.Serialize(new
+            var bedrockPolicy = accountId
+                .Apply(id => JsonSerializer.Serialize(new
                 {
                     Version = "2012-10-17",
                     Statement = new[]
@@ -292,7 +380,7 @@ public class IamStack : ComponentResource
                             Resource = new[]
                             {
                                 $"arn:aws:bedrock:*::foundation-model/*",
-                                $"arn:aws:bedrock:*:{identity.AccountId}:inference-profile/*",
+                                $"arn:aws:bedrock:*:{id}:inference-profile/*",
                             },
                         },
                     },
@@ -316,35 +404,8 @@ public class IamStack : ComponentResource
                     "enableAwsConnect is true but connectInstanceId is not set.");
             }
 
-            var kvsPolicy = JsonSerializer.Serialize(new
-            {
-                Version = "2012-10-17",
-                Statement = new[]
-                {
-                    new
-                    {
-                        Sid = "KinesisVideoListStreams",
-                        Effect = "Allow",
-                        Action = new[]
-                        {
-                            "kinesisvideo:ListStreams",
-                        },
-                        Resource = "*",
-                    },
-                    new
-                    {
-                        Sid = "KinesisVideoAccess",
-                        Effect = "Allow",
-                        Action = new[]
-                        {
-                            "kinesisvideo:GetDataEndpoint",
-                            "kinesisvideo:GetMedia",
-                            "kinesisvideo:DescribeStream",
-                        },
-                        Resource = $"arn:aws:kinesisvideo:*:*:stream/{config.KvsStreamPrefix}-*",
-                    },
-                },
-            });
+            var kvsPolicy = accountId.Apply(id =>
+                BuildKvsPolicy(config.AwsRegion, id, config.KvsStreamPrefix));
 
             new RolePolicy($"{name}-task-kvs", new RolePolicyArgs
             {
@@ -352,8 +413,8 @@ public class IamStack : ComponentResource
                 Policy = kvsPolicy,
             }, new CustomResourceOptions { Parent = this });
 
-            var connectPolicy = Output.Create(GetCallerIdentity.InvokeAsync())
-                .Apply(identity => JsonSerializer.Serialize(new
+            var connectPolicy = accountId
+                .Apply(id => JsonSerializer.Serialize(new
                 {
                     Version = "2012-10-17",
                     Statement = new[]
@@ -374,8 +435,8 @@ public class IamStack : ComponentResource
                             },
                             Resource = new[]
                             {
-                                $"arn:aws:connect:{config.AwsRegion}:{identity.AccountId}:instance/{config.ConnectInstanceId}",
-                                $"arn:aws:connect:{config.AwsRegion}:{identity.AccountId}:instance/{config.ConnectInstanceId}/*",
+                                $"arn:aws:connect:{config.AwsRegion}:{id}:instance/{config.ConnectInstanceId}",
+                                $"arn:aws:connect:{config.AwsRegion}:{id}:instance/{config.ConnectInstanceId}/*",
                             },
                         },
                     },
@@ -417,6 +478,75 @@ public class IamStack : ComponentResource
         }
 
         TaskRoleArn = taskRole.Arn;
+
+        // ===================
+        // Frontend IAM Roles (Isolated / Least Privilege)
+        // ===================
+        // The internet-facing Next.js frontend only needs image pulls and
+        // CloudWatch Logs from its execution role, and zero application AWS
+        // permissions from its task role. Keeping these separate prevents a
+        // frontend compromise from reading Secrets Manager, S3, SES, Bedrock,
+        // or Connect.
+
+        var frontendTaskExecutionRole = new Role($"{name}-frontend-execution-role", new RoleArgs
+        {
+            Name = config.ResourceName("ecs-frontend-execution"),
+            AssumeRolePolicy = ecsTasksAssumeRolePolicy,
+            Tags = new InputMap<string>
+            {
+                ["Name"] = config.ResourceName("ecs-frontend-execution"),
+                ["Project"] = config.ProjectName,
+                ["Environment"] = config.Environment,
+            },
+        }, new CustomResourceOptions { Parent = this });
+
+        new RolePolicyAttachment($"{name}-frontend-execution-managed", new RolePolicyAttachmentArgs
+        {
+            Role = frontendTaskExecutionRole.Name,
+            PolicyArn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy",
+        }, new CustomResourceOptions { Parent = this });
+
+        FrontendTaskExecutionRoleArn = frontendTaskExecutionRole.Arn;
+
+        var frontendTaskRole = new Role($"{name}-frontend-task-role", new RoleArgs
+        {
+            Name = config.ResourceName("ecs-frontend-task"),
+            AssumeRolePolicy = ecsTasksAssumeRolePolicy,
+            Tags = new InputMap<string>
+            {
+                ["Name"] = config.ResourceName("ecs-frontend-task"),
+                ["Project"] = config.ProjectName,
+                ["Environment"] = config.Environment,
+            },
+        }, new CustomResourceOptions { Parent = this });
+
+        // Explicitly scope frontend log stream writes to the frontend log group only.
+        var frontendLogsPolicy = frontendLogGroupArn.Apply(arn => JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new[]
+            {
+                new
+                {
+                    Sid = "WriteFrontendLogs",
+                    Effect = "Allow",
+                    Action = new[]
+                    {
+                        "logs:CreateLogStream",
+                        "logs:PutLogEvents",
+                    },
+                    Resource = new[] { $"{arn}:*" },
+                },
+            },
+        }));
+
+        new RolePolicy($"{name}-frontend-task-logs", new RolePolicyArgs
+        {
+            Role = frontendTaskRole.Name,
+            Policy = frontendLogsPolicy,
+        }, new CustomResourceOptions { Parent = this });
+
+        FrontendTaskRoleArn = frontendTaskRole.Arn;
 
         RegisterOutputs();
     }

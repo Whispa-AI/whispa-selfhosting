@@ -1,5 +1,6 @@
 using System;
 using Pulumi;
+using Pulumi.Aws.CloudWatch;
 using Pulumi.Aws.Ecs;
 using Pulumi.Aws.Ecs.Inputs;
 using Pulumi.Aws.Alb;
@@ -48,6 +49,18 @@ public class ComputeStack : ComponentResource
     /// <summary>Frontend target group ARN suffix, the TargetGroup dimension of its CloudWatch metrics</summary>
     public Output<string> FrontendTargetGroupArnSuffix { get; }
 
+    /// <summary>
+    /// Drops all Linux capabilities on Fargate containers (neither the FastAPI
+    /// backend nor the Next.js frontend requires elevated capabilities).
+    /// </summary>
+    public static object DefaultLinuxParameters() => new
+    {
+        capabilities = new
+        {
+            drop = new[] { "ALL" },
+        },
+    };
+
     public ComputeStack(
         string name,
         WhispaConfig config,
@@ -57,8 +70,11 @@ public class ComputeStack : ComponentResource
         Output<ImmutableArray<string>> privateSubnetIds,
         Output<string> albSecurityGroupId,
         Output<string> ecsSecurityGroupId,
+        Output<string> frontendEcsSecurityGroupId,
         Output<string> taskExecutionRoleArn,
         Output<string> taskRoleArn,
+        Output<string> frontendTaskExecutionRoleArn,
+        Output<string> frontendTaskRoleArn,
         Output<string> dbEndpoint,
         Output<int> dbPort,
         Output<string> audioBucketName,
@@ -323,7 +339,36 @@ public class ComputeStack : ComponentResource
         // ECS Cluster
         // ===================
 
-        var cluster = new Cluster($"{name}-cluster", new ClusterArgs
+        ClusterConfigurationArgs? clusterConfiguration = null;
+        if (config.EnableEcsExec)
+        {
+            var execAuditLogGroup = new LogGroup($"{name}-ecs-exec-audit", new LogGroupArgs
+            {
+                Name = $"/ecs/{config.ResourceName("exec-audit")}",
+                RetentionInDays = config.LogRetentionDays,
+                Tags = new InputMap<string>
+                {
+                    ["Name"] = config.ResourceName("ecs-exec-audit"),
+                    ["Project"] = config.ProjectName,
+                    ["Environment"] = config.Environment,
+                },
+            }, new CustomResourceOptions { Parent = this });
+
+            clusterConfiguration = new ClusterConfigurationArgs
+            {
+                ExecuteCommandConfiguration = new ClusterConfigurationExecuteCommandConfigurationArgs
+                {
+                    Logging = "OVERRIDE",
+                    LogConfiguration = new ClusterConfigurationExecuteCommandConfigurationLogConfigurationArgs
+                    {
+                        CloudWatchLogGroupName = execAuditLogGroup.Name,
+                        CloudWatchEncryptionEnabled = false,
+                    },
+                },
+            };
+        }
+
+        var clusterArgs = new ClusterArgs
         {
             Name = config.ResourceName("cluster"),
             Settings = new[]
@@ -340,7 +385,13 @@ public class ComputeStack : ComponentResource
                 ["Project"] = config.ProjectName,
                 ["Environment"] = config.Environment,
             },
-        }, new CustomResourceOptions { Parent = this });
+        };
+        if (clusterConfiguration is not null)
+        {
+            clusterArgs.Configuration = clusterConfiguration;
+        }
+
+        var cluster = new Cluster($"{name}-cluster", clusterArgs, new CustomResourceOptions { Parent = this });
 
         // ===================
         // Backend Task Definition
@@ -374,6 +425,7 @@ public class ComputeStack : ComponentResource
                     name = "backend",
                     image = config.BackendImage,
                     essential = true,
+                    linuxParameters = DefaultLinuxParameters(),
                     // SIGTERM -> SIGKILL window (Fargate default is 30s, max 120s).
                     // Normally the drain machinery empties the task BEFORE ECS stops
                     // it, so this is headroom for call finalization on non-drain
@@ -567,6 +619,7 @@ public class ComputeStack : ComponentResource
                     name = "frontend",
                     image = config.FrontendImage,
                     essential = true,
+                    linuxParameters = DefaultLinuxParameters(),
                     portMappings = new[]
                     {
                         new { containerPort = 3000, protocol = "tcp" },
@@ -599,8 +652,8 @@ public class ComputeStack : ComponentResource
             NetworkMode = "awsvpc",
             Cpu = config.FrontendCpu.ToString(),
             Memory = config.FrontendMemory.ToString(),
-            ExecutionRoleArn = taskExecutionRoleArn,
-            TaskRoleArn = taskRoleArn,
+            ExecutionRoleArn = frontendTaskExecutionRoleArn,
+            TaskRoleArn = frontendTaskRoleArn,
             ContainerDefinitions = frontendContainerDef,
             Tags = new InputMap<string>
             {
@@ -670,7 +723,7 @@ public class ComputeStack : ComponentResource
                 Enable = true,
                 Rollback = true,
             },
-            EnableExecuteCommand = true,  // For debugging with ECS Exec
+            EnableExecuteCommand = config.EnableEcsExec,
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("backend-service"),
@@ -701,7 +754,7 @@ public class ComputeStack : ComponentResource
             NetworkConfiguration = new ServiceNetworkConfigurationArgs
             {
                 Subnets = privateSubnetIds,
-                SecurityGroups = new[] { ecsSecurityGroupId },
+                SecurityGroups = new[] { frontendEcsSecurityGroupId },
                 AssignPublicIp = false,
             },
             LoadBalancers = new[]
@@ -718,7 +771,7 @@ public class ComputeStack : ComponentResource
                 Enable = true,
                 Rollback = true,
             },
-            EnableExecuteCommand = true,
+            EnableExecuteCommand = false,
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("frontend-service"),
