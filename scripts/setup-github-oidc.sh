@@ -6,34 +6,77 @@
 # What it creates:
 #   1. An IAM OIDC provider for token.actions.githubusercontent.com (idempotent —
 #      skipped if it already exists).
-#   2. An IAM role the workflow assumes, with its trust policy scoped to *your*
-#      GitHub repo so no other repo can assume it.
+#   2. An IAM role the workflow assumes, with its trust policy bound to explicit
+#      GitHub Environments in *your* GitHub repo (never arbitrary branches/PRs).
 #
-# The role is granted AdministratorAccess because Pulumi for this project touches
-# ECS, RDS, Lambda, Secrets Manager, ALB, VPC, Route53, ACM, IAM, CloudWatch, KMS,
-# SES, EventBridge and S3. Tightening to least-privilege is a worthwhile follow-up
-# once your deploys are stable; it is not required to get started.
+# By default, the role is granted AdministratorAccess because Pulumi touches
+# ECS, RDS, Lambda, Secrets Manager, ALB, VPC, Route53, ACM, IAM, CloudWatch,
+# KMS, SES, EventBridge, and S3. Pass POLICY_ARN to attach a scoped
+# least-privilege policy instead once your environments are stable.
 #
 # Usage (run with AWS credentials for the TARGET account, e.g. an admin/SSO session):
 #   GH_REPO="your-org/your-private-deploy-repo" ./scripts/setup-github-oidc.sh
 #
 # Optional overrides:
-#   ROLE_NAME   (default: whispa-pulumi-deploy)
-#   AWS_REGION  (default: ap-southeast-2)  — only used in the printed hints
+#   GH_ENVIRONMENTS       (default: dev,test) — comma-separated GitHub Environment names
+#   ROLE_NAME             (default: whispa-pulumi-deploy)
+#   AWS_REGION            (default: ap-southeast-2) — only used in the printed hints
+#   MAX_SESSION_DURATION  (default: 3600) — seconds (3600..43200)
+#   POLICY_ARN            (default: arn:aws:iam::aws:policy/AdministratorAccess)
 #
 set -euo pipefail
 
 GH_REPO="${GH_REPO:?set GH_REPO to your GitHub repo, e.g. your-org/whispa-deploy}"
+GH_ENVIRONMENTS="${GH_ENVIRONMENTS:-dev,test}"
 ROLE_NAME="${ROLE_NAME:-whispa-pulumi-deploy}"
 AWS_REGION="${AWS_REGION:-ap-southeast-2}"
+MAX_SESSION_DURATION="${MAX_SESSION_DURATION:-3600}"
+POLICY_ARN="${POLICY_ARN:-arn:aws:iam::aws:policy/AdministratorAccess}"
+
+if [[ ! "$GH_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  echo "Error: GH_REPO must be in 'owner/repo' format (got: $GH_REPO)" >&2
+  exit 1
+fi
+
+if ! [[ "$MAX_SESSION_DURATION" =~ ^[0-9]+$ ]] || (( MAX_SESSION_DURATION < 3600 || MAX_SESSION_DURATION > 43200 )); then
+  echo "Error: MAX_SESSION_DURATION must be an integer between 3600 and 43200 (got: $MAX_SESSION_DURATION)" >&2
+  exit 1
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "Error: jq is required to construct the IAM trust policy safely." >&2
+  exit 1
+fi
+
+# Build exact environment subject claims: repo:<owner>/<repo>:environment:<env>
+IFS=',' read -r -a RAW_ENVS <<< "$GH_ENVIRONMENTS"
+SUB_CLAIMS=()
+for raw_env in "${RAW_ENVS[@]}"; do
+  env_name="${raw_env//[[:space:]]/}"
+  if [ -z "$env_name" ]; then
+    continue
+  fi
+  if [[ ! "$env_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Error: invalid GitHub Environment name '$env_name' in GH_ENVIRONMENTS" >&2
+    exit 1
+  fi
+  SUB_CLAIMS+=("repo:${GH_REPO}:environment:${env_name}")
+done
+
+if [ "${#SUB_CLAIMS[@]}" -eq 0 ]; then
+  echo "Error: GH_ENVIRONMENTS must contain at least one environment name" >&2
+  exit 1
+fi
 
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 OIDC_HOST="token.actions.githubusercontent.com"
 OIDC_PROVIDER_ARN="arn:aws:iam::${ACCOUNT_ID}:oidc-provider/${OIDC_HOST}"
 
-echo "==> AWS account: ${ACCOUNT_ID}"
-echo "==> GitHub repo: ${GH_REPO}"
-echo "==> Role name:   ${ROLE_NAME}"
+echo "==> AWS account:  ${ACCOUNT_ID}"
+echo "==> GitHub repo:  ${GH_REPO}"
+echo "==> Environments: ${GH_ENVIRONMENTS}"
+echo "==> Role name:    ${ROLE_NAME}"
+echo "==> Max session:  ${MAX_SESSION_DURATION}s"
 echo
 
 # 1. Ensure the GitHub OIDC provider exists (one per account).
@@ -50,54 +93,66 @@ else
   echo "Created OIDC provider."
 fi
 
-# 2. Trust policy: only workflows in THIS repo may assume the role. The StringLike
-#    on `sub` covers both branch runs (repo:ORG/REPO:ref:...) and, if you later add
-#    GitHub Environments with reviewers, environment runs (repo:ORG/REPO:environment:...).
-trust_policy() {
-  cat <<EOF
-{
-  "Version": "2012-10-17",
-  "Statement": [{
-    "Effect": "Allow",
-    "Principal": { "Federated": "${OIDC_PROVIDER_ARN}" },
-    "Action": "sts:AssumeRoleWithWebIdentity",
-    "Condition": {
-      "StringEquals": { "${OIDC_HOST}:aud": "sts.amazonaws.com" },
-      "StringLike":   { "${OIDC_HOST}:sub": "repo:${GH_REPO}:*" }
-    }
-  }]
-}
-EOF
-}
+# 2. Trust policy: only jobs targeting the named GitHub Environments in THIS repo
+#    may assume the role (prevents unreviewed branches/PRs from assuming AWS access).
+TRUST_POLICY_DOC="$(
+  printf '%s\n' "${SUB_CLAIMS[@]}" | jq -Rs \
+    --arg provider "$OIDC_PROVIDER_ARN" \
+    --arg host "$OIDC_HOST" \
+    'split("\n") | map(select(length > 0)) | {
+      Version: "2012-10-17",
+      Statement: [{
+        Effect: "Allow",
+        Principal: { Federated: $provider },
+        Action: "sts:AssumeRoleWithWebIdentity",
+        Condition: {
+          StringEquals: {
+            ($host + ":aud"): "sts.amazonaws.com",
+            ($host + ":sub"): .
+          }
+        }
+      }]
+    }'
+)"
 
 if aws iam get-role --role-name "$ROLE_NAME" >/dev/null 2>&1; then
-  echo "Role ${ROLE_NAME} already exists — updating its trust policy."
+  echo "Role ${ROLE_NAME} already exists — updating its trust policy and session duration."
   aws iam update-assume-role-policy \
     --role-name "$ROLE_NAME" \
-    --policy-document "$(trust_policy)"
+    --policy-document "$TRUST_POLICY_DOC"
+  aws iam update-role \
+    --role-name "$ROLE_NAME" \
+    --max-session-duration "$MAX_SESSION_DURATION" \
+    >/dev/null
 else
   echo "Creating role ${ROLE_NAME}..."
-  # 8h max session — a first-time stack provision can run 60+ minutes while ACM
-  # certificate validation waits on DNS.
   aws iam create-role \
     --role-name "$ROLE_NAME" \
     --description "Pulumi deploy role for ${GH_REPO} (GitHub Actions OIDC)" \
-    --assume-role-policy-document "$(trust_policy)" \
-    --max-session-duration 28800 \
+    --assume-role-policy-document "$TRUST_POLICY_DOC" \
+    --max-session-duration "$MAX_SESSION_DURATION" \
     --tags Key=purpose,Value=pulumi-deploy Key=repo,Value="${GH_REPO}" \
     >/dev/null
   aws iam attach-role-policy \
     --role-name "$ROLE_NAME" \
-    --policy-arn arn:aws:iam::aws:policy/AdministratorAccess
-  echo "Created role and attached AdministratorAccess."
+    --policy-arn "$POLICY_ARN"
+  echo "Created role and attached ${POLICY_ARN}."
+  if [ "$POLICY_ARN" = "arn:aws:iam::aws:policy/AdministratorAccess" ]; then
+    echo "Note: consider replacing AdministratorAccess with a scoped least-privilege policy once deploys are stable."
+  fi
 fi
 
 ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${ROLE_NAME}"
 
 echo
 echo "================================================================"
-echo "Done. Set these GitHub repository variables on ${GH_REPO}"
-echo "(Settings -> Secrets and variables -> Actions -> Variables):"
+echo "Done. Next steps in ${GH_REPO}:"
+echo
+echo "1. Create GitHub Environments (${GH_ENVIRONMENTS}) under"
+echo "   Settings -> Environments (add required reviewers for production)."
+echo
+echo "2. Set these GitHub repository variables under"
+echo "   Settings -> Secrets and variables -> Actions -> Variables:"
 echo
 echo "  PULUMI_DEPLOY_ROLE_ARN = ${ROLE_ARN}"
 echo "  AWS_REGION             = ${AWS_REGION}"

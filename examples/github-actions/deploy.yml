@@ -41,10 +41,16 @@ permissions:
   id-token: write   # required to request the OIDC token for AWS
   contents: read
 
+concurrency:
+  group: deploy-${{ inputs.stack }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
     name: Deploy ${{ inputs.stack }}
     runs-on: ubuntu-latest
+    environment: ${{ inputs.stack }}
+    timeout-minutes: 90
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       DEPLOY_ROLE_ARN: ${{ vars.PULUMI_DEPLOY_ROLE_ARN }}
@@ -53,7 +59,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve app version
         id: ver
@@ -66,17 +72,20 @@ jobs:
             echo "(infra/pulumi/Config/Version.cs). Run this workflow from a release tag"
             echo "for a strict infra+app lockstep deploy."
             echo "image_tag=" >> "$GITHUB_OUTPUT"
+            echo "config_map=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Strip a leading "v"; reject anything that isn't a bare version so we
-          # never accidentally deploy a pasted full image path or a stray tag.
+          # never accidentally deploy a pasted full image path or inject config keys.
           TAG="${VERSION#v}"
-          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-._].+)?$ ]]; then
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-._][0-9A-Za-z._-]+)?$ ]]; then
             echo "::error::version '$VERSION' is not a bare version like 0.0.89 — enter just the version, not a full image path"
             exit 1
           fi
+          CONFIG_MAP=$(jq -nc --arg tag "$TAG" '{"whispa:imageTag":{"value":$tag}}')
           echo "Deploying app version $TAG (backend & frontend share it)"
           echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "config_map=$CONFIG_MAP" >> "$GITHUB_OUTPUT"
 
       - name: Verify required configuration is set
         run: |
@@ -112,23 +121,22 @@ jobs:
         run: cp "stacks/${STACK_NAME}.yaml" "infra/pulumi/Pulumi.${STACK_NAME}.yaml"
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          # 8h session — a first-time stack provision can run 60+ minutes when ACM
-          # certificate validation waits on DNS. The role's MaxSessionDuration must
-          # allow at least this much (the setup script sets it to 28800).
-          role-duration-seconds: 28800
+          # 1h default session — raise (up to the role's MaxSessionDuration) only
+          # for a first-time provision waiting on manual ACM DNS validation.
+          role-duration-seconds: 3600
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0"
 
       - name: Pulumi up
         id: up
-        uses: pulumi/actions@v6
+        uses: pulumi/actions@8582a9e8cc630786854029b4e09281acd6794b58 # v6
         env:
           PULUMI_BACKEND_URL: ${{ env.PULUMI_BACKEND_URL }}
           # Empty/unused when secrets are encrypted with AWS KMS (the deploy role
@@ -142,11 +150,8 @@ jobs:
           # deploy is seen as drift and deployed again, not skipped as unchanged.
           refresh: true
           # Only applied when a version was entered; otherwise the baked-in
-          # default tag (Config/Version.cs) is used. Doubled braces are escaped
-          # for format(); the result is JSON: { "whispa:imageTag": { "value": "X" } }.
-          # Block scalar (|-) so YAML doesn't choke on the ':' inside the expression.
-          config-map: |-
-            ${{ steps.ver.outputs.image_tag && format('{{ "whispa:imageTag": {{ "value": "{0}" }} }}', steps.ver.outputs.image_tag) || '' }}
+          # default tag (Config/Version.cs) is used. Built safely with jq above.
+          config-map: ${{ steps.ver.outputs.config_map }}
 
       - name: Verify the backend serves the deployed version
         # Pulumi already fails if a service rolls back (infra/rollout-gate);

@@ -89,12 +89,23 @@ You'll point each stack at it when you init it (next section), e.g.
 Run the helper with credentials for the target AWS account:
 
 ```bash
-GH_REPO="your-org/your-private-deploy-repo" ./scripts/setup-github-oidc.sh
+GH_REPO="your-org/your-private-deploy-repo" \
+GH_ENVIRONMENTS="dev,test" \
+  ./scripts/setup-github-oidc.sh
 ```
 
 It creates (idempotently) the GitHub OIDC provider and an IAM role whose trust
-policy is scoped to **only your repo**, then prints the exact variable values to
-set next. (It attaches `AdministratorAccess` — fine to start; tighten later.)
+policy is bound to **only the named GitHub Environments in your repo** (so
+unreviewed branches or PRs cannot assume the role), with a 1-hour default
+session duration, then prints the exact variable values to set next.
+(It attaches `AdministratorAccess` by default — pass `POLICY_ARN` to attach a
+scoped least-privilege policy instead once deploys are stable.)
+
+Next, create matching **GitHub Environments** (`dev`, `test`, and `prod` if
+applicable) under **Settings → Environments** in your deploy repository. For
+production environments, enable **Required reviewers** and restrict deployment
+branches/tags so a workflow run requires explicit human approval before
+receiving AWS credentials.
 
 ### 4. GitHub repository variables
 
