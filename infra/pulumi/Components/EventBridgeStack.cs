@@ -1,6 +1,4 @@
-using System;
-using System.IO;
-using System.IO.Compression;
+using System.Collections.Generic;
 using System.Text.Json;
 using Pulumi;
 using Pulumi.Aws;
@@ -29,38 +27,51 @@ public class EventBridgeStack : ComponentResource
     /// <summary>EventBridge rule name</summary>
     public Output<string> RuleName { get; }
 
+    /// <summary>
+    /// Builds an in-memory Pulumi AssetArchive for the EventBridge consumer Lambda
+    /// (avoids predictable temp files in /tmp).
+    /// </summary>
+    public static AssetArchive CreateCodeArchive() =>
+        new(new Dictionary<string, AssetOrArchive>
+        {
+            ["index.mjs"] = new StringAsset(GetLambdaCode()),
+        });
+
     public EventBridgeStack(
         string name,
         WhispaConfig config,
         Output<string> backendUrl,
-        Output<string> connectApiKey,
+        Output<string> connectApiKeySecretArn,
         ComponentResourceOptions? options = null)
         : base("whispa:eventbridge:EventBridgeStack", name, options)
     {
         var functionName = config.ResourceName("eventbridge-consumer");
+        var accountId = Output.Create(GetCallerIdentity.InvokeAsync()).Apply(id => id.AccountId);
+
+        // =====================
+        // Managed CloudWatch Log Group
+        // =====================
+
+        var logGroup = new LogGroup($"{name}-log-group", new LogGroupArgs
+        {
+            Name = $"/aws/lambda/{functionName}",
+            RetentionInDays = config.LogRetentionDays,
+            Tags = new InputMap<string>
+            {
+                ["Name"] = config.ResourceName("eventbridge-consumer-logs"),
+                ["Project"] = config.ProjectName,
+                ["Environment"] = config.Environment,
+            },
+        }, new CustomResourceOptions { Parent = this });
 
         // =====================
         // IAM Role for Lambda
         // =====================
 
-        var assumeRolePolicy = JsonSerializer.Serialize(new
-        {
-            Version = "2012-10-17",
-            Statement = new[]
-            {
-                new
-                {
-                    Effect = "Allow",
-                    Principal = new { Service = "lambda.amazonaws.com" },
-                    Action = "sts:AssumeRole",
-                },
-            },
-        });
-
         var lambdaRole = new Role($"{name}-role", new RoleArgs
         {
             Name = config.ResourceName("eventbridge-consumer-role"),
-            AssumeRolePolicy = assumeRolePolicy,
+            AssumeRolePolicy = accountId.Apply(LambdaStack.LambdaAssumeRolePolicy),
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("eventbridge-consumer-role"),
@@ -75,12 +86,28 @@ public class EventBridgeStack : ComponentResource
             PolicyArn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
         }, new CustomResourceOptions { Parent = this });
 
+        new RolePolicy($"{name}-secret-read", new RolePolicyArgs
+        {
+            Role = lambdaRole.Name,
+            Policy = connectApiKeySecretArn.Apply(secretArn => JsonSerializer.Serialize(new
+            {
+                Version = "2012-10-17",
+                Statement = new[]
+                {
+                    new
+                    {
+                        Sid = "ReadConnectApiKey",
+                        Effect = "Allow",
+                        Action = new[] { "secretsmanager:GetSecretValue" },
+                        Resource = secretArn,
+                    },
+                },
+            })),
+        }, new CustomResourceOptions { Parent = this });
+
         // =====================
         // Lambda Function
         // =====================
-
-        var lambdaCode = GetLambdaCode();
-        var zipPath = CreateDeploymentPackage(lambdaCode);
 
         // Webhook URL: backend /awsconnect/eventbridge endpoint
         var webhookUrl = backendUrl.Apply(url => $"{url.TrimEnd('/')}/awsconnect/eventbridge");
@@ -91,7 +118,7 @@ public class EventBridgeStack : ComponentResource
             Runtime = Runtime.NodeJS22dX,
             Handler = "index.handler",
             Role = lambdaRole.Arn,
-            Code = new FileArchive(zipPath),
+            Code = CreateCodeArchive(),
             Timeout = 30,
             MemorySize = 128,
             Environment = new FunctionEnvironmentArgs
@@ -99,7 +126,7 @@ public class EventBridgeStack : ComponentResource
                 Variables = new InputMap<string>
                 {
                     ["WEBHOOK_URL"] = webhookUrl,
-                    ["CONNECT_API_KEY"] = connectApiKey,
+                    ["CONNECT_API_KEY_SECRET_ARN"] = connectApiKeySecretArn,
                 },
             },
             Tags = new InputMap<string>
@@ -108,14 +135,12 @@ public class EventBridgeStack : ComponentResource
                 ["Project"] = config.ProjectName,
                 ["Environment"] = config.Environment,
             },
-        }, new CustomResourceOptions { Parent = this });
+        }, new CustomResourceOptions { Parent = this, DependsOn = { logGroup } });
 
         // =====================
         // EventBridge Rule
         // =====================
 
-        // Construct the Connect instance ARN for filtering
-        var accountId = Output.Create(GetCallerIdentity.InvokeAsync()).Apply(id => id.AccountId);
         var instanceArn = Output.Format(
             $"arn:aws:connect:{config.AwsRegion}:{accountId}:instance/{config.ConnectInstanceId}");
 
@@ -186,64 +211,76 @@ public class EventBridgeStack : ComponentResource
 
     /// <summary>
     /// Returns the EventBridge consumer Lambda code (Node.js/ESM).
-    /// Forwards Connect contact events to the Whispa backend webhook.
+    /// Fetches the Connect API key from Secrets Manager at cold start and logs
+    /// only non-PII delivery metadata.
     /// </summary>
-    private static string GetLambdaCode() => """
+    public static string GetLambdaCode() => """
+import {
+  GetSecretValueCommand,
+  SecretsManagerClient,
+} from "@aws-sdk/client-secrets-manager";
+
 const WEBHOOK_URL = process.env.WEBHOOK_URL;
-const CONNECT_API_KEY = process.env.CONNECT_API_KEY;
+const CONNECT_API_KEY_SECRET_ARN = process.env.CONNECT_API_KEY_SECRET_ARN || "";
+const secretsClient = CONNECT_API_KEY_SECRET_ARN
+  ? new SecretsManagerClient({})
+  : null;
+let cachedApiKey = null;
+
+async function getApiKey() {
+  if (cachedApiKey !== null) {
+    return cachedApiKey;
+  }
+  if (secretsClient && CONNECT_API_KEY_SECRET_ARN) {
+    const resp = await secretsClient.send(
+      new GetSecretValueCommand({ SecretId: CONNECT_API_KEY_SECRET_ARN }),
+    );
+    const raw = (resp.SecretString || "").trim();
+    if (raw.startsWith("{")) {
+      const parsed = JSON.parse(raw);
+      cachedApiKey = String(parsed.CONNECT_API_KEY || "").trim();
+    } else {
+      cachedApiKey = raw;
+    }
+    return cachedApiKey;
+  }
+  cachedApiKey = (process.env.CONNECT_API_KEY || "").trim();
+  return cachedApiKey;
+}
 
 export const handler = async (event) => {
+  const contactId = event?.detail?.contactId || "unknown";
   try {
+    const apiKey = await getApiKey();
     const res = await fetch(WEBHOOK_URL, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(CONNECT_API_KEY ? { "x-api-key": CONNECT_API_KEY } : {}),
+        ...(apiKey ? { "x-api-key": apiKey } : {}),
       },
       body: JSON.stringify(event),
     });
 
-    const text = await res.text();
-    console.log("Forwarded event:", {
+    console.log("Forwarded Connect event", {
+      contactId,
       status: res.status,
       ok: res.ok,
-      body: text,
     });
 
     return {
       statusCode: res.ok ? 200 : 502,
-      body: JSON.stringify({ ok: res.ok, status: res.status, response: text }),
+      body: JSON.stringify({ ok: res.ok, status: res.status }),
     };
   } catch (err) {
-    console.error("Failed to forward event", err);
+    console.error("Failed to forward Connect event", {
+      contactId,
+      error: err instanceof Error ? err.name : "Error",
+    });
     return {
       statusCode: 500,
-      body: JSON.stringify({ ok: false, error: String(err) }),
+      body: JSON.stringify({ ok: false }),
     };
   }
 };
 """;
-
-    /// <summary>
-    /// Creates a temporary zip file containing the Lambda code as index.mjs (ESM).
-    /// </summary>
-    private static string CreateDeploymentPackage(string code)
-    {
-        var codeHash = Convert.ToHexString(
-            System.Security.Cryptography.SHA256.HashData(
-                System.Text.Encoding.UTF8.GetBytes(code))).ToLowerInvariant()[..16];
-
-        var tempDir = Path.GetTempPath();
-        var zipPath = Path.Combine(tempDir, $"whispa-eventbridge-consumer-{codeHash}.zip");
-
-        if (!File.Exists(zipPath))
-        {
-            using var zipArchive = ZipFile.Open(zipPath, ZipArchiveMode.Create);
-            var entry = zipArchive.CreateEntry("index.mjs");
-            using var writer = new StreamWriter(entry.Open());
-            writer.Write(code);
-        }
-
-        return zipPath;
-    }
 }
