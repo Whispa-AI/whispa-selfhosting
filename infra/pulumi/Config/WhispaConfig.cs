@@ -645,13 +645,51 @@ public class WhispaConfig
     public bool EnableEcsExec => _config.GetBoolean("enableEcsExec") ?? !IsProduction;
 
     /// <summary>
-    /// An environment is production when its name ends in "prod": "prod" itself
-    /// and prefixed names like "acme-prod". The single definition every
-    /// production-only setting uses; an equality check against "prod" misses
-    /// the prefixed names.
+    /// Enable deletion protection on RDS and ALB (default: true in production).
+    /// Set explicitly via whispa:deletionProtection to override environment inference.
     /// </summary>
-    public static bool IsProductionEnvironment(string environment) =>
-        environment.EndsWith("prod", StringComparison.Ordinal);
+    public bool DeletionProtection => _config.GetBoolean("deletionProtection") ?? IsProduction;
+
+    /// <summary>
+    /// Expose FastAPI interactive docs (/docs, /redoc, /openapi.json) through the ALB
+    /// (default: false in production, true in non-production).
+    /// </summary>
+    public bool ExposeApiDocs => _config.GetBoolean("exposeApiDocs") ?? !IsProduction;
+
+    /// <summary>
+    /// Optional AWS WAFv2 Web ACL ARN to associate with the Application Load Balancer.
+    /// </summary>
+    public string? WafWebAclArn => _config.Get("wafWebAclArn");
+
+    /// <summary>
+    /// Store ALB HTTP access logs in an encrypted, lifecycle-managed S3 bucket
+    /// (default: false; recommended true for production forensic readiness).
+    /// </summary>
+    public bool EnableAlbAccessLogs => _config.GetBoolean("enableAlbAccessLogs") ?? false;
+
+    /// <summary>Retention period in days for ALB access logs when enabled (default: 90)</summary>
+    public int AlbAccessLogsRetentionDays => _config.GetInt32("albAccessLogsRetentionDays") ?? 90;
+
+    /// <summary>
+    /// An environment is production when its name is "prod" or "production", or
+    /// ends with "-prod", "_prod", "-production", or "_production" (case-insensitive).
+    /// The single definition every production-only setting uses.
+    /// </summary>
+    public static bool IsProductionEnvironment(string environment)
+    {
+        if (string.IsNullOrWhiteSpace(environment))
+        {
+            return false;
+        }
+
+        var normalized = environment.Trim();
+        return normalized.Equals("prod", StringComparison.OrdinalIgnoreCase)
+            || normalized.Equals("production", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("-prod", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("_prod", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("-production", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("_production", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>Project name prefix for resources (default: whispa)</summary>
     public string ProjectName => _config.Get("projectName") ?? "whispa";

@@ -12,18 +12,27 @@ public class ProductionEnvironmentTests
 {
     [Theory]
     [InlineData("prod")]
-    [InlineData("cc-prod")]
+    [InlineData("PROD")]
+    [InlineData("production")]
+    [InlineData("PRODUCTION")]
+    [InlineData("corp-prod")]
     [InlineData("acme-prod")]
-    public void Names_Ending_In_Prod_Are_Production(string environment)
+    [InlineData("acme_prod")]
+    [InlineData("acme-production")]
+    [InlineData("acme_production")]
+    public void Production_Environment_Names_Are_Recognised(string environment)
     {
         Assert.True(WhispaConfig.IsProductionEnvironment(environment));
     }
 
     [Theory]
+    [InlineData("")]
     [InlineData("dev")]
     [InlineData("test")]
-    [InlineData("cc-test")]
+    [InlineData("staging")]
+    [InlineData("corp-test")]
     [InlineData("prod-copy")]
+    [InlineData("preprod")]
     public void Other_Names_Are_Not_Production(string environment)
     {
         Assert.False(WhispaConfig.IsProductionEnvironment(environment));

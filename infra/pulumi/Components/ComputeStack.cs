@@ -1,10 +1,15 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Pulumi;
 using Pulumi.Aws.CloudWatch;
 using Pulumi.Aws.Ecs;
 using Pulumi.Aws.Ecs.Inputs;
 using Pulumi.Aws.Alb;
 using Pulumi.Aws.Alb.Inputs;
+using Pulumi.Aws.S3;
+using Pulumi.Aws.S3.Inputs;
+using Pulumi.Aws.WafV2;
 using Pulumi.Command.Local;
 using System.Collections.Immutable;
 using Whispa.Aws.Pulumi.Configuration;
@@ -61,6 +66,67 @@ public class ComputeStack : ComponentResource
         },
     };
 
+    /// <summary>
+    /// Path-based ALB listener rules routed to the backend target group, keeping
+    /// existing priorities stable and omitting interactive docs paths unless enabled.
+    /// </summary>
+    public static (string NameSuffix, int Priority, string PathPattern)[] BackendPathRules(bool exposeApiDocs)
+    {
+        var rules = new List<(string NameSuffix, int Priority, string PathPattern)>
+        {
+            ("0", 10, "/api/*"),
+            ("1", 11, "/auth/*"),
+            ("2", 12, "/health"),
+        };
+
+        if (exposeApiDocs)
+        {
+            rules.Add(("3", 13, "/docs"));
+            rules.Add(("4", 14, "/docs/*"));
+            rules.Add(("5", 15, "/openapi.json"));
+            rules.Add(("6", 16, "/redoc"));
+        }
+
+        rules.Add(("7", 17, "/ws/*"));
+        return rules.ToArray();
+    }
+
+    /// <summary>
+    /// Bucket policy allowing the regional AWS ELB service account to deliver
+    /// ALB access logs while denying non-TLS transport.
+    /// </summary>
+    public static string AlbAccessLogsBucketPolicy(string bucketArn, string elbAccountArn) =>
+        JsonSerializer.Serialize(new
+        {
+            Version = "2012-10-17",
+            Statement = new object[]
+            {
+                new
+                {
+                    Sid = "AllowAlbAccessLogs",
+                    Effect = "Allow",
+                    Principal = new { AWS = elbAccountArn },
+                    Action = "s3:PutObject",
+                    Resource = $"{bucketArn}/*",
+                },
+                new
+                {
+                    Sid = "DenyInsecureTransport",
+                    Effect = "Deny",
+                    Principal = "*",
+                    Action = "s3:*",
+                    Resource = new[] { bucketArn, $"{bucketArn}/*" },
+                    Condition = new
+                    {
+                        Bool = new Dictionary<string, string>
+                        {
+                            ["aws:SecureTransport"] = "false",
+                        },
+                    },
+                },
+            },
+        });
+
     public ComputeStack(
         string name,
         WhispaConfig config,
@@ -114,21 +180,116 @@ public class ComputeStack : ComponentResource
         // Application Load Balancer
         // ===================
 
-        var alb = new LoadBalancer($"{name}-alb", new LoadBalancerArgs
+        LoadBalancerAccessLogsArgs? albAccessLogs = null;
+        BucketPolicy? albLogsPolicy = null;
+        if (config.EnableAlbAccessLogs)
+        {
+            var albLogsBucket = new Bucket($"{name}-alb-logs", new BucketArgs
+            {
+                BucketPrefix = $"{config.ProjectName}-{config.Environment}-alb-logs-",
+                ForceDestroy = !config.DeletionProtection,
+                Tags = new InputMap<string>
+                {
+                    ["Name"] = config.ResourceName("alb-logs"),
+                    ["Project"] = config.ProjectName,
+                    ["Environment"] = config.Environment,
+                },
+            }, new CustomResourceOptions { Parent = this });
+
+            var albLogsPab = new BucketPublicAccessBlock($"{name}-alb-logs-pab", new BucketPublicAccessBlockArgs
+            {
+                Bucket = albLogsBucket.Id,
+                BlockPublicAcls = true,
+                BlockPublicPolicy = true,
+                IgnorePublicAcls = true,
+                RestrictPublicBuckets = true,
+            }, new CustomResourceOptions { Parent = this });
+
+            new BucketServerSideEncryptionConfigurationV2($"{name}-alb-logs-sse", new BucketServerSideEncryptionConfigurationV2Args
+            {
+                Bucket = albLogsBucket.Id,
+                Rules = new[]
+                {
+                    new BucketServerSideEncryptionConfigurationV2RuleArgs
+                    {
+                        ApplyServerSideEncryptionByDefault = new BucketServerSideEncryptionConfigurationV2RuleApplyServerSideEncryptionByDefaultArgs
+                        {
+                            SseAlgorithm = "AES256",
+                        },
+                    },
+                },
+            }, new CustomResourceOptions { Parent = this });
+
+            new BucketLifecycleConfigurationV2($"{name}-alb-logs-lifecycle", new BucketLifecycleConfigurationV2Args
+            {
+                Bucket = albLogsBucket.Id,
+                Rules = new[]
+                {
+                    new BucketLifecycleConfigurationV2RuleArgs
+                    {
+                        Id = "expire-alb-logs",
+                        Status = "Enabled",
+                        Filter = new BucketLifecycleConfigurationV2RuleFilterArgs(),
+                        Expiration = new BucketLifecycleConfigurationV2RuleExpirationArgs
+                        {
+                            Days = config.AlbAccessLogsRetentionDays,
+                        },
+                    },
+                },
+            }, new CustomResourceOptions { Parent = this });
+
+            var elbAccountArn = global::Pulumi.Aws.Elb.GetServiceAccount.Invoke().Apply(a => a.Arn);
+            albLogsPolicy = new BucketPolicy($"{name}-alb-logs-policy", new BucketPolicyArgs
+            {
+                Bucket = albLogsBucket.Id,
+                Policy = Output.Tuple(albLogsBucket.Arn, elbAccountArn)
+                    .Apply(v => AlbAccessLogsBucketPolicy(v.Item1, v.Item2)),
+            }, new CustomResourceOptions { Parent = this, DependsOn = { albLogsPab } });
+
+            albAccessLogs = new LoadBalancerAccessLogsArgs
+            {
+                Bucket = albLogsBucket.BucketName,
+                Enabled = true,
+            };
+        }
+
+        var albArgs = new LoadBalancerArgs
         {
             Name = config.ResourceName("alb"),
             Internal = false,
             LoadBalancerType = "application",
             SecurityGroups = new[] { albSecurityGroupId },
             Subnets = publicSubnetIds,
-            EnableDeletionProtection = config.IsProduction,
+            DropInvalidHeaderFields = true,
+            EnableDeletionProtection = config.DeletionProtection,
             Tags = new InputMap<string>
             {
                 ["Name"] = config.ResourceName("alb"),
                 ["Project"] = config.ProjectName,
                 ["Environment"] = config.Environment,
             },
-        }, new CustomResourceOptions { Parent = this });
+        };
+        if (albAccessLogs is not null)
+        {
+            albArgs.AccessLogs = albAccessLogs;
+        }
+
+        var albOptions = new CustomResourceOptions { Parent = this };
+        if (albLogsPolicy is not null)
+        {
+            albOptions.DependsOn = new InputList<Resource> { albLogsPolicy };
+        }
+
+        var alb = new LoadBalancer($"{name}-alb", albArgs, albOptions);
+
+        if (!string.IsNullOrWhiteSpace(config.WafWebAclArn))
+        {
+            new WebAclAssociation($"{name}-alb-waf", new WebAclAssociationArgs
+            {
+                ResourceArn = alb.Arn,
+                WebAclArn = config.WafWebAclArn,
+            }, new CustomResourceOptions { Parent = this });
+        }
 
         AlbDnsName = alb.DnsName;
         AlbZoneId = alb.ZoneId;
@@ -306,21 +467,20 @@ public class ComputeStack : ComponentResource
             }, new CustomResourceOptions { Parent = this });
         }
 
-        // Route /api/* and other backend paths to backend
-        var backendPaths = new[] { "/api/*", "/auth/*", "/health", "/docs", "/docs/*", "/openapi.json", "/redoc", "/ws/*" };
-        for (int i = 0; i < backendPaths.Length; i++)
+        // Route /api/* and other backend paths to backend (interactive docs gated by exposeApiDocs)
+        foreach (var (suffix, priority, pathPattern) in BackendPathRules(config.ExposeApiDocs))
         {
-            new ListenerRule($"{name}-backend-rule-{i}", new ListenerRuleArgs
+            new ListenerRule($"{name}-backend-rule-{suffix}", new ListenerRuleArgs
             {
                 ListenerArn = httpsListener.Arn,
-                Priority = 10 + i,
+                Priority = priority,
                 Conditions = new[]
                 {
                     new ListenerRuleConditionArgs
                     {
                         PathPattern = new ListenerRuleConditionPathPatternArgs
                         {
-                            Values = new[] { backendPaths[i] },
+                            Values = new[] { pathPattern },
                         },
                     },
                 },
