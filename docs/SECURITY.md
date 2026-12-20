@@ -30,7 +30,8 @@ Internet → ALB (public) → ECS Tasks (private) → RDS (private)
 **In Transit**:
 - All external traffic uses TLS 1.2+ (TLS 1.2 limited to AEAD cipher suites, with hybrid post-quantum key exchange for clients that support it)
 - ALB terminates TLS with ACM certificates; ALB-to-ECS traffic stays inside private VPC subnets over security-group-restricted HTTP
-- Database connections between ECS and RDS enforce SSL/TLS (`rds.force_ssl`)
+- **ALB hardening**: `DropInvalidHeaderFields` is enabled by default, interactive API docs (`/docs`, `/redoc`, `/openapi.json`) are hidden in production unless `whispa:exposeApiDocs` is set, and an opt-in regional AWS WAFv2 Web ACL (`whispa:enableWaf: true`, or bring-your-own via `whispa:wafWebAclArn`) can filter HTTP(S) traffic at the ALB. WAF covers HTTP(S) requests through the ALB, not separate UDP media ingress or frames inside an already-established WebSocket connection.
+- **Database connections** between ECS and RDS enforce SSL/TLS (`rds.force_ssl`)
 
 **At Rest**:
 - RDS encryption enabled by default
