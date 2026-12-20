@@ -155,6 +155,8 @@ public class ComputeStack : ComponentResource
         int[]? mediaPorts = null,
         Output<ImmutableArray<string>>? mediaTargetGroupArns = null,
         IReadOnlyList<Resource>? mediaListeners = null,
+        // Managed or BYO regional WAFv2 Web ACL ARN (optional; see WafStack).
+        Input<string>? wafWebAclArn = null,
         ComponentResourceOptions? options = null)
         : base("whispa:compute:ComputeStack", name, options)
     {
@@ -282,12 +284,14 @@ public class ComputeStack : ComponentResource
 
         var alb = new LoadBalancer($"{name}-alb", albArgs, albOptions);
 
-        if (!string.IsNullOrWhiteSpace(config.WafWebAclArn))
+        var effectiveWafWebAclArn = wafWebAclArn
+            ?? (string.IsNullOrWhiteSpace(config.WafWebAclArn) ? null : (Input<string>)config.WafWebAclArn);
+        if (effectiveWafWebAclArn is not null)
         {
             new WebAclAssociation($"{name}-alb-waf", new WebAclAssociationArgs
             {
                 ResourceArn = alb.Arn,
-                WebAclArn = config.WafWebAclArn,
+                WebAclArn = effectiveWafWebAclArn,
             }, new CustomResourceOptions { Parent = this });
         }
 

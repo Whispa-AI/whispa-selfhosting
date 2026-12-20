@@ -24,6 +24,9 @@ return await Deployment.RunAsync(() =>
     // Fails closed on an unusable or unintentionally open media configuration.
     config.ValidateMediaIngress();
 
+    // Fails closed on conflicting or invalid WAF configuration.
+    config.ValidateWaf();
+
     // ===================
     // Phase 1: Foundation
     // ===================
@@ -82,6 +85,13 @@ return await Deployment.RunAsync(() =>
             healthCheckPort: 8000);
     }
 
+    // Managed ALB WAF (optional; mutually exclusive with whispa:wafWebAclArn).
+    WafStack? waf = null;
+    if (config.EnableWaf)
+    {
+        waf = new WafStack("waf", config);
+    }
+
     var certificateArn = config.AutoCertificate
         ? new CertificateStack("certificate", config, config.HostedZoneId!).CertificateArn
         : Output.Create(config.CertificateArn!);
@@ -113,7 +123,8 @@ return await Deployment.RunAsync(() =>
         mediaTargetGroupArns: mediaIngress?.TargetGroupArns,
         // ECS rejects a target group whose load balancer has no listener yet,
         // so the service must wait for them.
-        mediaListeners: mediaIngress?.Listeners);
+        mediaListeners: mediaIngress?.Listeners,
+        wafWebAclArn: waf is not null ? (Input<string>)waf.WebAclArn : null);
 
     // Alert on failed deployments: ECS rolls them back on its own, silently.
     if (config.EnableDeploymentAlerts && monitoring.AlertTopicArn is not null)
@@ -234,6 +245,13 @@ return await Deployment.RunAsync(() =>
         // what it would allowlist.
         outputs["mediaAdvertiseAddress"] = mediaIngress.AdvertiseAddress;
         outputs["mediaDnsName"] = mediaIngress.DnsName;
+    }
+
+    if (waf is not null)
+    {
+        outputs["wafWebAclArn"] = waf.WebAclArn;
+        outputs["wafWebAclName"] = waf.WebAclName;
+        outputs["wafMode"] = config.WafMode;
     }
 
     return outputs;

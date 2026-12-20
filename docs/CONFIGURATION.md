@@ -55,6 +55,19 @@ Control how AWS resources are named:
 The deployment always creates 2 AZs, a NAT Gateway, and public/private subnets.
 VPC flow logs (all traffic) go to the CloudWatch log group `/vpc/{projectName}/{environment}/flow-logs`; see [Log retention](#log-retention).
 
+### Web Application Firewall (WAF)
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `whispa:enableWaf` | `false` | Provision a managed regional AWS WAFv2 Web ACL and attach it to the ALB. Mutually exclusive with `whispa:wafWebAclArn` |
+| `whispa:wafMode` | `count` | Managed WAF action mode: `count` (watch-only metrics, no blocking) or `block` (enforce managed rule groups) |
+| `whispa:wafRuleCountOverrides` | `{}` | Optional JSON map of `{ managedRuleGroupName: [subRuleName, ...] }` whose sub-rules stay in `Count` mode even when `wafMode` is `block` |
+| `whispa:wafWebAclArn` | (none) | Bring-your-own regional AWS WAFv2 Web ACL ARN to associate with the ALB. Mutually exclusive with `whispa:enableWaf` |
+
+The managed Web ACL attaches `AWSManagedRulesAmazonIpReputationList`, `AWSManagedRulesKnownBadInputsRuleSet`, and `AWSManagedRulesCommonRuleSet` (925 WCU total) with CloudWatch metrics enabled and request sampling/logging disabled so customer request payloads are not stored in AWS WAF. `SizeRestrictions_BODY` in `AWSManagedRulesCommonRuleSet` stays in `Count` mode by default because Whispa accepts multipart audio, CSV, and screenshot uploads larger than AWS WAF's 8 KB body-size threshold (the backend enforces per-endpoint upload size limits).
+
+Roll out in `count` mode first, inspect `AWS/WAFV2` `CountedRequests` metrics over real login, upload, integration, and WebSocket traffic, add any false-positive sub-rules to `whispa:wafRuleCountOverrides`, then switch `whispa:wafMode` to `block`. WAF covers HTTP(S) through the ALB, not separate UDP media ingress or frames inside an already-established WebSocket connection.
+
 ## Database (RDS)
 
 | Key | Default | Description |

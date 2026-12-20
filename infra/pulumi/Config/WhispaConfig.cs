@@ -657,9 +657,90 @@ public class WhispaConfig
     public bool ExposeApiDocs => _config.GetBoolean("exposeApiDocs") ?? !IsProduction;
 
     /// <summary>
+    /// Provision a managed regional AWS WAFv2 Web ACL and attach it to the ALB
+    /// (default: false). Mutually exclusive with whispa:wafWebAclArn.
+    /// </summary>
+    public bool EnableWaf => _config.GetBoolean("enableWaf") ?? false;
+
+    /// <summary>
+    /// Managed WAF evaluation mode when enableWaf is true: "count" (monitoring only,
+    /// default) or "block" (enforce managed rule groups).
+    /// </summary>
+    public string WafMode => (_config.Get("wafMode") ?? "count").Trim().ToLowerInvariant();
+
+    /// <summary>
+    /// Optional map of AWS managed rule group name -> sub-rule names to keep in Count
+    /// mode even when wafMode is "block" (e.g. {"AWSManagedRulesCommonRuleSet": ["NoUserAgent_HEADER"]}).
+    /// </summary>
+    public Dictionary<string, string[]> WafRuleCountOverrides =>
+        _config.GetObject<Dictionary<string, string[]>>("wafRuleCountOverrides") ?? new();
+
+    /// <summary>
     /// Optional AWS WAFv2 Web ACL ARN to associate with the Application Load Balancer.
+    /// Mutually exclusive with whispa:enableWaf.
     /// </summary>
     public string? WafWebAclArn => _config.Get("wafWebAclArn");
+
+    /// <summary>
+    /// Reject conflicting or invalid WAF configuration before Pulumi talks to AWS.
+    /// </summary>
+    public void ValidateWaf() =>
+        ValidateWafConfig(EnableWaf, WafWebAclArn, WafMode, WafRuleCountOverrides);
+
+    public static void ValidateWafConfig(
+        bool enableWaf,
+        string? wafWebAclArn,
+        string? wafMode,
+        IReadOnlyDictionary<string, string[]>? ruleCountOverrides = null)
+    {
+        if (enableWaf && !string.IsNullOrWhiteSpace(wafWebAclArn))
+        {
+            throw new InvalidOperationException(
+                "enableWaf and wafWebAclArn cannot both be set: an ALB supports only one "
+                + "AWS WAFv2 Web ACL association. Use enableWaf for the managed Web ACL, or "
+                + "wafWebAclArn to attach an externally managed Web ACL.");
+        }
+
+        var normalizedMode = Components.WafStack.NormalizeMode(wafMode);
+        if (normalizedMode != Components.WafStack.ModeCount && normalizedMode != Components.WafStack.ModeBlock)
+        {
+            throw new InvalidOperationException(
+                $"wafMode must be \"{Components.WafStack.ModeCount}\" or \"{Components.WafStack.ModeBlock}\"; "
+                + $"got \"{wafMode}\".");
+        }
+
+        if (ruleCountOverrides is null)
+        {
+            return;
+        }
+
+        var knownGroups = new HashSet<string>(Components.WafStack.ManagedRuleGroups, StringComparer.Ordinal);
+        foreach (var (group, rules) in ruleCountOverrides)
+        {
+            if (!knownGroups.Contains(group))
+            {
+                throw new InvalidOperationException(
+                    $"wafRuleCountOverrides contains unknown managed rule group \"{group}\". "
+                    + $"Supported groups: {string.Join(", ", Components.WafStack.ManagedRuleGroups)}.");
+            }
+
+            if (rules is null)
+            {
+                continue;
+            }
+
+            foreach (var rule in rules)
+            {
+                var trimmed = rule?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(trimmed)
+                    || !System.Text.RegularExpressions.Regex.IsMatch(trimmed, @"^[0-9A-Za-z_-]{1,128}$"))
+                {
+                    throw new InvalidOperationException(
+                        $"wafRuleCountOverrides[\"{group}\"] contains an invalid rule name: \"{rule}\".");
+                }
+            }
+        }
+    }
 
     /// <summary>
     /// Store ALB HTTP access logs in an encrypted, lifecycle-managed S3 bucket
