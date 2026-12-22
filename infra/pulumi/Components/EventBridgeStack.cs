@@ -27,6 +27,9 @@ public class EventBridgeStack : ComponentResource
     /// <summary>EventBridge rule name</summary>
     public Output<string> RuleName { get; }
 
+    /// <summary>Managed CloudWatch log group name</summary>
+    public Output<string> LogGroupName { get; }
+
     /// <summary>
     /// Builds an in-memory Pulumi AssetArchive for the EventBridge consumer Lambda
     /// (avoids predictable temp files in /tmp).
@@ -52,9 +55,12 @@ public class EventBridgeStack : ComponentResource
         // Managed CloudWatch Log Group
         // =====================
 
+        // Dedicated non-default path (outside /aws/lambda/{functionName}) avoids
+        // ResourceAlreadyExistsException when upgrading existing deployments
+        // whose default log group was already auto-created by AWS Lambda.
         var logGroup = new LogGroup($"{name}-log-group", new LogGroupArgs
         {
-            Name = $"/aws/lambda/{functionName}",
+            Name = LambdaStack.ManagedLogGroupName(config.ProjectName, config.Environment, "eventbridge-consumer"),
             RetentionInDays = config.LogRetentionDays,
             Tags = new InputMap<string>
             {
@@ -121,6 +127,7 @@ public class EventBridgeStack : ComponentResource
             Code = CreateCodeArchive(),
             Timeout = 30,
             MemorySize = 128,
+            LoggingConfig = LambdaStack.CreateLoggingConfig(logGroup.Name),
             Environment = new FunctionEnvironmentArgs
             {
                 Variables = new InputMap<string>
@@ -205,6 +212,7 @@ public class EventBridgeStack : ComponentResource
         FunctionArn = lambda.Arn;
         FunctionName = lambda.Name;
         RuleName = rule.Name;
+        LogGroupName = logGroup.Name;
 
         RegisterOutputs();
     }
