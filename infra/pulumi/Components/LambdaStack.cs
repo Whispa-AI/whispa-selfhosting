@@ -23,6 +23,30 @@ public class LambdaStack : ComponentResource
     /// <summary>Lambda function name</summary>
     public Output<string> FunctionName { get; }
 
+    /// <summary>Managed CloudWatch log group name</summary>
+    public Output<string> LogGroupName { get; }
+
+    /// <summary>
+    /// Builds a Pulumi-managed CloudWatch log group name for a Lambda function
+    /// outside AWS Lambda's default <c>/aws/lambda/{functionName}</c> namespace.
+    /// Avoiding the default prefix prevents <c>ResourceAlreadyExistsException</c>
+    /// when upgrading deployments where AWS Lambda already auto-created the
+    /// default log group on first invocation.
+    /// </summary>
+    public static string ManagedLogGroupName(string projectName, string environment, string suffix) =>
+        $"/{projectName}/{environment}/lambda/{suffix}";
+
+    /// <summary>
+    /// Builds a Lambda <see cref="FunctionLoggingConfigArgs"/> routing logs to
+    /// a Pulumi-managed CloudWatch log group in plain-text format.
+    /// </summary>
+    public static FunctionLoggingConfigArgs CreateLoggingConfig(Input<string> logGroupName) =>
+        new()
+        {
+            LogFormat = "Text",
+            LogGroup = logGroupName,
+        };
+
     /// <summary>
     /// Lambda execution trust policy scoped to lambda.amazonaws.com and this AWS account.
     /// AWS Connect invokes the function via lambda:InvokeFunction resource permission
@@ -71,10 +95,13 @@ public class LambdaStack : ComponentResource
         var functionName = config.ResourceName("connect-lambda");
         var accountId = Output.Create(GetCallerIdentity.InvokeAsync()).Apply(id => id.AccountId);
 
-        // Managed CloudWatch Log Group with bounded retention
+        // Managed CloudWatch Log Group with bounded retention. Uses a dedicated
+        // non-default path (outside /aws/lambda/{functionName}) so upgrading
+        // existing deployments never collides with AWS Lambda's auto-created
+        // default log group.
         var logGroup = new LogGroup($"{name}-log-group", new LogGroupArgs
         {
-            Name = $"/aws/lambda/{functionName}",
+            Name = ManagedLogGroupName(config.ProjectName, config.Environment, "connect-lambda"),
             RetentionInDays = config.LogRetentionDays,
             Tags = new InputMap<string>
             {
@@ -134,6 +161,7 @@ public class LambdaStack : ComponentResource
             Code = CreateCodeArchive(),
             Timeout = 30,
             MemorySize = 128,
+            LoggingConfig = CreateLoggingConfig(logGroup.Name),
             Environment = new FunctionEnvironmentArgs
             {
                 Variables = new InputMap<string>
@@ -165,6 +193,7 @@ public class LambdaStack : ComponentResource
 
         FunctionArn = lambda.Arn;
         FunctionName = lambda.Name;
+        LogGroupName = logGroup.Name;
 
         RegisterOutputs();
     }
